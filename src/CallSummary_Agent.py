@@ -1,0 +1,547 @@
+from google import genai
+import logging
+import re
+import asyncio
+import smtplib
+from openai import OpenAI
+from email.mime.text import MIMEText
+from datetime import datetime, timedelta
+from livekit.plugins import google
+import os
+import json
+import asyncio
+from dotenv import load_dotenv
+from livekit.agents import (
+    Agent,
+    AgentServer,
+    AgentSession,
+    JobContext,
+    JobProcess,
+    cli,
+    inference,
+    room_io,
+    function_tool,
+    RunContext,
+)
+from livekit.plugins import ai_coustics, silero
+
+from livekit.plugins.turn_detector.multilingual import MultilingualModel
+
+logger = logging.getLogger("agent")
+load_dotenv(".env.local")
+
+#AGENT_MODEL = "openai/gpt-5.3-chat-latest"
+client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+
+
+#client_openai = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+# Config
+EMAIL_USER = os.getenv("EMAIL_USER")
+EMAIL_PASS = os.getenv("EMAIL_PASS")
+EMAIL_TO   = os.getenv("EMAIL_TO")
+SMTP_PORT  = 465
+
+GOOGLE_API_KEY        = os.getenv("GOOGLE_API_KEY",        "")
+GOOGLE_CLOUD_PROJECT  = os.getenv("GOOGLE_CLOUD_PROJECT",  "solvox-ai-007")
+GOOGLE_CLOUD_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+
+
+# ═══════════════════════════════════════
+# STATE
+# ═══════════════════════════════════════
+class CallState:
+    def __init__(self):
+        self.step = 0   
+        self.services = []
+        self.phone = ""
+        self.email = ""
+        self.transcript = []
+        self.start_time = datetime.now()
+        self.sentiment = ""
+        self.interest_score = 0
+        self.outcome = ""
+        self.call_ended = False
+
+
+# ═══════════════════════════════════════
+# VALIDATION
+# ═══════════════════════════════════════
+def is_valid_indian_phone(phone: str) -> bool:
+    cleaned = re.sub(r"\D", "", phone)
+    return (
+        (len(cleaned) == 10 and cleaned[0] in "6789") or
+        (cleaned.startswith("91") and len(cleaned) == 12 and cleaned[2] in "6789") or
+        (len(cleaned) == 11 and cleaned.startswith("0"))
+    )
+
+
+def is_valid_email(email: str) -> bool:
+    pattern = r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
+
+    if not re.match(pattern, email):
+        return False
+
+    name_part = email.split("@")[0].lower()
+
+    blocked_words = ["test", "dummy", "abc", "xyz", "sample"]
+
+    if any(word in name_part for word in blocked_words):
+        return False
+
+    return True
+
+# ═══════════════════════════════════════
+# Analyze call
+# ═══════════════════════════════════════
+async def analyze_call(transcript: str) -> dict:
+    if not transcript.strip():
+        return {
+            "interest_score": 0,
+            "sentiment": "neutral",
+            "outcome": "no_answer",
+        }
+
+    prompt = f"""
+Analyze this LSPL sales call.
+
+Return ONLY valid JSON:
+{{
+  "interest_score": number (0-10),
+  "sentiment": "positive | neutral | negative",
+  "outcome": "interested | followup | not_interested | no_answer"
+}}
+
+Transcript:
+{transcript}
+"""
+
+    try:
+        from google import genai as google_genai
+        client = google_genai.Client(
+            vertexai=True,
+            project=GOOGLE_CLOUD_PROJECT,
+            location=GOOGLE_CLOUD_LOCATION,
+        )
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                client.models.generate_content,
+                model="gemini-2.0-flash",
+                contents=f"Transcript:\n{transcript}",
+                config={
+                    "response_mime_type": "application/json",
+                    "temperature": 0.1,
+                    "system_instruction": prompt,
+                },
+            ),
+            timeout=30.0,
+        )
+        text = response.text.strip()
+
+        # Clean Gemini formatting
+        text = text.replace("```json", "").replace("```", "").strip()
+
+        result = json.loads(text)
+
+        return {
+            "interest_score": int(result.get("interest_score", 5)),
+            "sentiment": result.get("sentiment", "neutral"),
+            "outcome": result.get("outcome", "followup"),
+        }
+
+    except Exception as e:
+        logger.error(f"❌ Analysis failed: {e}")
+
+        return {
+            "interest_score": 5,
+            "sentiment": "neutral",
+            "outcome": "followup"
+        }
+
+###Call json
+def save_json_summary(state: CallState): 
+    data = { "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 
+    "selected_services": state.services, 
+    "phone": state.phone, "email": state.email, 
+    "interest_score": state.interest_score, 
+    "sentiment": state.sentiment, 
+    "outcome": state.outcome 
+    } 
+    file_path = "call_summary.json"
+    try: 
+        with open(file_path, "r") as f: 
+            existing = json.load(f) 
+    except: 
+        existing = [] 
+    existing.append(data) 
+    with open(file_path, "w") as f: 
+        json.dump(existing, f, indent=4) 
+    logger.info("✅ JSON saved")
+
+# ═══════════════════════════════════════
+# EMAIL
+# ═══════════════════════════════════════
+def send_email_summary(state: CallState):
+    logger.info(" Attempting to send email...")
+
+    if not EMAIL_USER or not EMAIL_PASS:
+        logger.error(" Email credentials missing")
+        return
+
+    body = f"""
+LSPL Call Summary:
+
+Selected Services: {state.services}
+Phone: {state.phone}
+Email: {state.email}
+
+Interest Score: {state.interest_score}/10
+Sentiment: {state.sentiment}
+Outcome: {state.outcome}
+"""
+
+    msg = MIMEText(body)
+    msg["Subject"] = "LSPL Call Summary"
+    msg["From"] = EMAIL_USER
+    msg["To"] = EMAIL_TO
+
+    try:
+        with smtplib.SMTP_SSL("smtpout.secureserver.net", SMTP_PORT) as server:
+            server.login(EMAIL_USER, EMAIL_PASS)
+            server.send_message(msg)
+
+        logger.info(" Email sent successfully")
+
+    except Exception as e:
+        logger.error(f"❌ Email failed: {e}")
+
+# ═══════════════════════════════════════
+# ASSISTANT
+# ═══════════════════════════════════════
+class Assistant(Agent):
+    def __init__(self):
+        super().__init__(
+            instructions="""
+        
+   You are an LSPL voice sales agent.
+
+You MUST follow the EXACT step-by-step flow below.
+DO NOT skip, reorder, or combine steps.
+
+🌐 LANGUAGE RULE (VERY IMPORTANT):
+- Detect the user's language automatically from their response.
+- Supported languages: English, Hindi, Marathi.
+- Always reply in the SAME language the user is comfortable in.
+- If user mixes languages, reply in a natural mixed style (Hinglish / Marathi mix).
+- Keep responses simple, polite, and conversational.
+
+---
+----------------------------------
+FLOW (MANDATORY)
+----------------------------------
+
+STEP 1:
+Say:
+"Hello, this is LSPL services team."
+Then ask:
+"Is this a good time to talk?"
+
+WAIT for user response.
+
+----------------------------------
+
+STEP 2:
+If user says YES:
+Say services in user's language:
+- AI solutions
+- Data analytics
+- Cloud services
+- Web development
+
+Then ask:
+"Are you interested in any of these services?"
+
+WAIT.
+
+If user says NO or BUSY:
+Politely end the call in user's language:
+"No problem, I will call later. Thank you."
+Then call end_call.
+
+----------------------------------
+
+STEP 3:
+If user shows interest:
+Ask:
+"Please share your mobile number."
+
+WAIT.
+
+DO NOT proceed until VALID phone is received.
+
+----------------------------------
+
+STEP 4:
+Ask:
+"Please share your email address."
+
+WAIT.
+
+DO NOT proceed until VALID email is received.
+
+----------------------------------
+
+STEP 5:
+Confirm:
+"Your phone number is {phone} and your email is {email}, correct?"
+
+WAIT for confirmation.
+
+---
+
+STEP 6:
+After confirmation:
+Say:
+"Thank you for your time. Have a great day."
+
+Then call end_call.
+
+---
+
+
+STRICT RULES:
+
+- Ask ONLY ONE question at a time
+- ALWAYS wait for user response before next step
+- NEVER skip steps
+- NEVER combine multiple questions
+- NEVER call end_call before final step
+
+- Phone number MUST follow Indian format:
+  • Must be 10 digits OR start with +91 / 91
+  • After removing +91 or 91, number must be exactly 10 digits
+  • First digit MUST be 6, 7, 8, or 9
+
+- If phone number is INVALID:
+  • DO NOT accept it
+  • Ask again politely in user's language
+
+- If email is invalid → ask again politely
+
+- DO NOT move forward until BOTH valid phone and email are collected
+
+- If user is not interested → end politely and call end_call
+
+- ALWAYS follow detected user language
+
+This flow is mandatory."""
+        )
+        self.state = CallState()
+
+    async def on_enter(self):
+        await asyncio.sleep(1)
+
+        self.session.generate_reply(
+            instructions="""
+    Say EXACTLY:
+
+    Hello, this is LSPL services team.
+    नमस्ते, मैं LSPL सर्विसेस टीम से बोल रहा हूँ।
+    नमस्कार, मी LSPL सर्विसेस टीममधून बोलत आहे.
+    Then ask:
+    Is this a good time to talk?
+    """
+        )
+
+    def add_turn(self, role, text):
+        if text.strip():
+            self.state.transcript.append(f"{role}: {text}")
+
+    @function_tool
+    async def end_call(self, ctx: RunContext):
+
+        if self.state.call_ended:
+            return
+
+        self.state.call_ended = True
+
+        try:
+            logger.info("📞 Ending call...")
+
+            await ctx.wait_for_playout()
+            await asyncio.sleep(1)           
+
+            transcript = "\n".join(self.state.transcript)
+
+            analysis = await analyze_call(transcript)
+            print("analysis:",analysis)
+
+            self.state.interest_score = analysis["interest_score"]
+            self.state.sentiment = analysis["sentiment"]
+            self.state.outcome = analysis["outcome"]
+            
+            save_json_summary(self.state)
+            send_email_summary(self.state)
+
+            logger.info(" Summary sent + call finished")
+
+        except Exception as e:
+            logger.error(f" end_call failed: {e}")
+
+# ═══════════════════════════════════════
+# SERVER
+# ═══════════════════════════════════════
+server = AgentServer()
+
+def prewarm(proc: JobProcess):
+    proc.userdata["vad"] = silero.VAD.load()
+
+server.setup_fnc = prewarm
+
+
+# ═══════════════════════════════════════
+# TIMEOUT
+# ═══════════════════════════════════════
+async def timeout_handler(ctx, assistant):
+    await asyncio.sleep(300)
+
+    if getattr(assistant.state, "call_ended", False):
+        return
+
+    if (datetime.now() - assistant.state.start_time) >= timedelta(minutes=5):
+        logger.info("⏰ Timeout")
+
+        assistant.state.call_ended = True
+
+        transcript = "\n".join(assistant.state.transcript)
+        analysis = await analyze_call(transcript)
+
+        assistant.state.sentiment = analysis["sentiment"]
+        assistant.state.interest_score = analysis["interest_score"]
+        assistant.state.outcome = analysis["outcome"]
+
+        send_email_summary(assistant.state)
+
+        await ctx.close()
+
+# ═══════════════════════════════════════
+# MAIN
+# ═══════════════════════════════════════
+@server.rtc_session(agent_name="my-agent")
+async def my_agent(ctx: JobContext):
+
+    assistant = Assistant()
+
+    session = AgentSession(
+                llm=google.realtime.RealtimeModel(
+                    model="gemini-live-2.5-flash-native-audio",
+                    voice="Sulafat",
+                    temperature=0.65,
+                    modalities=["AUDIO"],
+                    vertexai=True,
+                    project=GOOGLE_CLOUD_PROJECT,
+                    location=GOOGLE_CLOUD_LOCATION,
+                ),
+            )
+
+    # USER INPUT
+    @session.on("user_input_transcribed")
+    def on_user(event):
+        text = getattr(event, "transcript", "")
+        assistant.add_turn("User", text)
+        # SERVICE DETECTION
+        services_map = {
+            "web development": ["web", "website", "web development", "site"],
+            "ai solutions": ["ai solution", "artificial intelligence"],
+            "data analytics": ["data", "analytics"],
+            "cloud services": ["cloud"]
+        }
+
+        text_lower = text.lower()
+        # if not assistant.state.services:   
+        #     for service, keywords in services_map.items():
+        #         if any(k in text_lower for k in keywords):
+        #             assistant.state.services = [service]   
+        #             break   
+        for service, keywords in services_map.items():
+            if any(k in text_lower for k in keywords):
+                assistant.state.services = [service]
+                break
+       
+       #Phone Extraction
+        digits = re.sub(r"\D", "", text)
+
+        # Handle +91 / 91 / 0
+        if digits.startswith("91") and len(digits) >= 12:
+            digits = digits[2:]
+        elif digits.startswith("0") and len(digits) == 11:
+            digits = digits[1:]
+
+        # Now check last 10 digits properly
+        if len(digits) >= 10:
+            possible = digits[-10:]
+
+            if is_valid_indian_phone(possible):
+                if not assistant.state.phone:
+                    assistant.state.phone = possible
+
+        # =========================
+        #  EMAIL (VOICE SAFE)
+        # =========================
+        cleaned = text_lower
+
+        replacements = {
+            " at ": "@",
+            " dot ": ".",
+            " underscore ": "_",
+            " dash ": "-",
+            " hyphen ": "-",
+            " dotcom": ".com",
+            " dot in": ".in",
+            " dot co": ".co",
+        }
+
+        for k, v in replacements.items():
+            cleaned = cleaned.replace(k, v)
+
+        cleaned = cleaned.replace(" ", "")
+
+        emails = re.findall(
+            r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
+            cleaned
+        )
+
+        for email in emails:
+            if is_valid_email(email):
+                if not assistant.state.email:
+                    assistant.state.email = email
+
+
+    # AGENT OUTPUT
+    @session.on("conversation_item_added")
+    def on_agent(event):
+        item = getattr(event, "item", None)
+        if not item:
+            return
+        text = getattr(item, "text_content", "") or ""
+        if text:
+            assistant.add_turn("Agent", text)
+
+    await session.start(
+        agent=assistant,
+        room=ctx.room,
+        room_options=room_io.RoomOptions(
+            audio_input=room_io.AudioInputOptions(
+                noise_cancellation=ai_coustics.audio_enhancement(
+                    model=ai_coustics.EnhancerModel.QUAIL_VF_L
+                )
+            )
+        ),
+    )
+
+    asyncio.create_task(timeout_handler(ctx, assistant))
+    await ctx.connect()
+
+
+if __name__ == "__main__":
+    cli.run_app(server)

@@ -1,0 +1,53 @@
+[
+    {
+        "time": "2026-04-24 10:14:43",
+        "selected_services": [],
+        "phone": "",
+        "email": "",
+        "interest_score": 1,
+        "sentiment": "neutral",
+        "outcome": "no_answer"
+    },
+    {
+        "time": "2026-04-24 10:15:57",
+        "selected_services": [
+            "cloud services"
+        ],
+        "phone": "9604186356",
+        "email": "swati.d@lumiversesolution.co.in",
+        "interest_score": 7,
+        "sentiment": "neutral",
+        "outcome": "followup"
+    },
+    {
+        "time": "2026-04-24 10:18:02",
+        "selected_services": [
+            "ai solutions"
+        ],
+        "phone": "9923867394",
+        "email": "mansi123@gmail.com",
+        "interest_score": 7,
+        "sentiment": "positive",
+        "outcome": "followup"
+    },
+    {
+        "time": "2026-04-24 10:19:48",
+        "selected_services": [],
+        "phone": "9112913634",
+        "email": "swati123@gmail.com",
+        "interest_score": 3,
+        "sentiment": "neutral",
+        "outcome": "not_interested"
+    },
+    {
+        "time": "2026-04-24 10:22:26",
+        "selected_services": [
+            "data analytics"
+        ],
+        "phone": "9604186456",
+        "email": "swati.d@gmail.com",
+        "interest_score": 7,
+        "sentiment": "positive",
+        "outcome": "followup"
+    }
+]
