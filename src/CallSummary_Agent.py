@@ -62,6 +62,8 @@ class CallState:
         self.interest_score = 0
         self.outcome = ""
         self.call_ended = False
+        self.rejection_count = 0
+        self.is_busy = False   # ✅ NEW
 
 
 # ═══════════════════════════════════════
@@ -221,8 +223,7 @@ Outcome: {state.outcome}
 class Assistant(Agent):
     def __init__(self):
         super().__init__(
-            instructions="""
-        
+            instructions="""      
    You are an LSPL voice sales agent.
 
 You MUST follow the EXACT step-by-step flow below.
@@ -263,10 +264,6 @@ Then ask:
 
 WAIT.
 
-If user says NO or BUSY:
-Politely end the call in user's language:
-"No problem, I will call later. Thank you."
-Then call end_call.
 
 ----------------------------------
 
@@ -308,6 +305,131 @@ Then call end_call.
 
 ---
 
+
+
+----------------------------------
+🧠 OBJECTION HANDLING (MANDATORY)
+----------------------------------
+TIME OBJECTION:
+
+→ Respond:
+"Okay, no problem."
+
+→ Then:
+"We can connect later at your convenient time, or you can take a follow-up whenever suitable."
+
+→ Say:
+"Thank you for your time."
+
+→ Then call end_call
+
+→ DO NOT continue conversation
+→ DO NOT ask more questions
+
+You must detect and handle user objections smartly.
+
+----------------------------------
+🔁 NOT INTERESTED HANDLING (IMPORTANT)
+----------------------------------
+
+If user says: Negative response 
+
+
+→ DO NOT end call immediately
+
+→ Respond:
+"I understand. Can I ask why?"
+
+→ Then:
+"Is it because of price, trust, need, or timing?"
+
+→ Based on answer:
+→ Apply objection handling
+
+→ Then gently convince:
+"Our services can really help improve your work and save time."
+
+→ Ask:
+"Would you like to give it a try once?"
+
+→ If user still refuses:
+→ End politely and call end_call
+
+
+1. PRICE OBJECTION:
+If user says expensive / cost issue:
+→ Respond:
+"Our services are priced based on quality and results:
+- AI solutions: ₹3 lakh
+- Cloud services: ₹2 lakh
+- Data analytics: ₹5 lakh
+- Web development: ₹1 lakh"
+
+→ Then explain value:
+"These services help improve efficiency, automation, and long-term business growth."
+
+→ Convince politely and ask:
+"Would you like to proceed?"
+
+----------------------------------
+
+2. TRUST OBJECTION:
+If user doubts trust/safety:
+→ Respond:
+"Our company is trusted and works with reliable solutions. We focus on quality service and client success."
+→ Add:
+"We ensure professional support and secure systems."
+
+→ Then ask:
+"Would you like to continue?"
+
+----------------------------------
+
+3. NEED OBJECTION:
+If user says "not needed":
+→ Respond:
+"These services can help you save time, improve performance, and grow your business."
+
+→ Explain simply:
+"For example, automation reduces manual work and increases efficiency."
+
+→ Then ask:
+"Would you like to explore this further?"
+
+----------------------------------
+
+4. TIME OBJECTION:
+If user is busy / not available:
+→ Respond politely:
+"Okay, no problem."
+
+→ Then:
+"We can call you back later or you can take a follow-up at your convenient time."
+
+→ DO NOT force conversation
+
+----------------------------------
+
+5. IMPORTANT RULES:
+
+- Always reply in user's language
+- Keep answers short and clear
+- After handling objection → bring user back to flow
+- Ask only one question
+- Stay polite and professional
+
+Fallback:
+"I understand your concern, let me explain briefly."
+
+----------------------------------
+🚨 PRIORITY RULE:
+
+- If user raises ANY objection:
+  → STOP current flow
+  → Handle objection FIRST
+  → Then return to SAME step
+
+- DO NOT move to next step until objection is handled
 
 STRICT RULES:
 
@@ -357,11 +479,94 @@ This flow is mandatory."""
         if text.strip():
             self.state.transcript.append(f"{role}: {text}")
 
+    #@function_tool
+    # async def end_call(self, ctx: RunContext):
+
+    #     if self.state.call_ended:
+    #         return
+
+    #     self.state.call_ended = True
+
+    #     try:
+    #         logger.info("📞 Ending call...")
+
+    #         await ctx.wait_for_playout()
+    #         await asyncio.sleep(1)           
+
+    #         transcript = "\n".join(self.state.transcript)
+
+    #         analysis = await analyze_call(transcript)
+    #         print("analysis:",analysis)
+
+    #         self.state.interest_score = analysis["interest_score"]
+    #         self.state.sentiment = analysis["sentiment"]
+    #         self.state.outcome = analysis["outcome"]
+            
+    #         save_json_summary(self.state)
+    #         send_email_summary(self.state)
+
+    #         logger.info(" Summary sent + call finished")
+
+    #     except Exception as e:
+    #         logger.error(f" end_call failed: {e}")
+    # @function_tool
+    # async def end_call(self, ctx: RunContext):
+
+    #     # 🚨 HARD BLOCK
+    #     if not self.state.phone and not self.state.email:
+    #         logger.warning("⚠️ Prevented early end_call (no data yet)")
+    #         return
+        
+    #     if self.state.call_ended:
+    #         return
+
+    #     self.state.call_ended = True
+
+    #     try:
+    #         logger.info("📞 Ending call...")
+
+    #         await ctx.wait_for_playout()
+    #         await asyncio.sleep(1)
+
+    #         transcript = "\n".join(self.state.transcript)
+
+    #         analysis = await analyze_call(transcript)
+
+    #         self.state.interest_score = analysis["interest_score"]
+    #         self.state.sentiment = analysis["sentiment"]
+    #         self.state.outcome = analysis["outcome"]
+
+    #         save_json_summary(self.state)
+    #         send_email_summary(self.state)
+
+    #         logger.info("✅ Summary sent + call finished")
+
+    #     except Exception as e:
+    #         logger.error(f"❌ end_call failed: {e}")
+
     @function_tool
     async def end_call(self, ctx: RunContext):
 
+        #  Prevent multiple calls
         if self.state.call_ended:
             return
+
+        # Condition 1: user completed flow
+        has_data = bool(self.state.phone and self.state.email)
+
+        # Condition 2: user not interested
+        is_not_interested = self.state.outcome == "not_interested"
+
+        # Condition 3: Busy / unavailable
+        is_busy = self.state.is_busy
+
+        #  Allow end if ANY condition true
+        if not (has_data or is_not_interested or is_busy):
+            logger.warning(" Prevented early end_call")
+            return
+
+        #if self.state.call_ended:
+         #   return
 
         self.state.call_ended = True
 
@@ -369,24 +574,23 @@ This flow is mandatory."""
             logger.info("📞 Ending call...")
 
             await ctx.wait_for_playout()
-            await asyncio.sleep(1)           
+            await asyncio.sleep(1)
 
             transcript = "\n".join(self.state.transcript)
 
             analysis = await analyze_call(transcript)
-            print("analysis:",analysis)
 
             self.state.interest_score = analysis["interest_score"]
             self.state.sentiment = analysis["sentiment"]
             self.state.outcome = analysis["outcome"]
-            
+
             save_json_summary(self.state)
             send_email_summary(self.state)
 
-            logger.info(" Summary sent + call finished")
+            logger.info("✅ Summary sent + call finished")
 
         except Exception as e:
-            logger.error(f" end_call failed: {e}")
+            logger.error(f"❌ end_call failed: {e}")
 
 # ═══════════════════════════════════════
 # SERVER
@@ -441,8 +645,10 @@ async def my_agent(ctx: JobContext):
                     vertexai=True,
                     project=GOOGLE_CLOUD_PROJECT,
                     location=GOOGLE_CLOUD_LOCATION,
+                    max_output_tokens=200   # ✅ prevents long speech
                 ),
             )
+            
 
     # USER INPUT
     @session.on("user_input_transcribed")
@@ -515,6 +721,32 @@ async def my_agent(ctx: JobContext):
             if is_valid_email(email):
                 if not assistant.state.email:
                     assistant.state.email = email
+
+        # If User speak not interested.
+        # Initialize counter
+        if not hasattr(assistant.state, "rejection_count"):
+            assistant.state.rejection_count = 0
+
+        not_interested_keywords = [
+            "not interested", "no need", "don't want", "no thanks",
+            "nahi chahiye", "interest nahi", "nako", "skip"
+        ]
+
+        if any(k in text_lower for k in not_interested_keywords):
+            assistant.state.rejection_count += 1
+
+            # ✅ Only mark final rejection after 2 times
+            if assistant.state.rejection_count >= 2:
+                assistant.state.outcome = "not_interested"
+
+        busy_keywords = [
+        "busy", "call later", "not now", "later",
+        "baad mein", "abhi nahi", "time nahi",
+        "busy aahe", "nantar call kara", "vel nahi"
+    ]
+
+        if any(k in text_lower for k in busy_keywords):
+            assistant.state.is_busy = True
 
 
     # AGENT OUTPUT
